@@ -1,0 +1,24 @@
+&pinctrl {
+	uart1_default: uart1_default {
+		group0 {
+			pinmux = <UART1_RX_PTE1>, <UART1_TX_PTE0>;
+			drive-strength = "low";
+			slew-rate = "slow";
+		};
+	};
+};
+
+/ {
+	soc {
+		uart1: uart@4006b000 {
+			compatible = "nxp,kinetis-uart";
+			reg = <0x4006b000 0x1000>;
+			interrupts = <13 0>;
+			clocks = <&sim KINETIS_SIM_CORESYS_CLK 0x1034 11>;
+			status = "okay";
+			current-speed = <115200>;
+			pinctrl-0 = <&uart1_default>;
+			pinctrl-names = "default";
+		};
+	};
+};
