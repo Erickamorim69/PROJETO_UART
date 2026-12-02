@@ -4,412 +4,283 @@
 #include <stdbool.h>
 #include "pwm_z42.h"
 
-#if !defined(PLACA1) && !defined(PLACA2)
-#error "Defina PLACA1 ou PLACA2 antes de compilar!"
-#endif
-
 /* =========================================================================
- * PAPEL DA PLACA NA REDE:
- * - Placa 1 (Mestre):  true  (controla o relógio de 5s e inicia a troca)
- * - Placa 2 (Escravo): false (obedece ao Mestre e responde com ACK)
+ * 1. CONFIGURAÇÕES GERAIS
  * ========================================================================= */
+#define SOU_MESTRE      true  /* true = Placa 1 (Mestre) | false = Placa 2 (Escravo) */
 
-#if defined(PLACA1)
-#define MESTRE true
+#define DEVICE_ID       0x01  /* Endereço desta placa no protocolo */
+#define PACKET_SIZE     6     /* Tamanho fixo do pacote: [ID, R, G, B, AÇÃO, CRC] */
+#define RX_TIMEOUT_MS   50    /* Tempo máximo para completar os 6 bytes */
 
-#elif defined(PLACA2)
-#define MESTRE false
-#endif
-
-/* =========================================================================
- * MAPEAMENTO DOS CANAIS PWM DO LED RGB NA FRDM-KL25Z
- * Vermelho: PTB18 (TPM2_CH0) | Verde: PTB19 (TPM2_CH1) | Azul: PTD1 (TPM0_CH1)
- * ========================================================================= */
-#define PWM_MODULO      255
-
-#define RED_TPM         TPM2
-#define RED_CH          0
-#define GREEN_TPM       TPM2
-#define GREEN_CH        1
-#define BLUE_TPM        TPM0
-#define BLUE_CH         1
-
-/* =========================================================================
- * DEFINIÇÕES DO PROTOCOLO RGB (6 bytes: ID | R | G | B | AÇÃO | CRC-8)
- * ========================================================================= */
-#define DEVICE_ID       0x01
-#define PACKET_SIZE     6
-#define RX_TIMEOUT_MS   50
-
+/* Ações aceitas no byte 4 do pacote */
 #define ACT_LIGAR       0x01
 #define ACT_DESLIGAR    0x02
 #define ACT_TOGGLE      0x03
 #define ACT_PISCA_1S    0x04
 #define ACT_PISCA_2S    0x05
 
-/* Comandos de Handshake Mestre-Escravo (enviados na UART1) */
-#define CMD_TROCAR      0xFE
-#define CMD_ACK         0xFF
-
-/* Dispositivos UART */
-static const struct device *const uart0 = DEVICE_DT_GET(DT_NODELABEL(uart0));
-static const struct device *const uart1 = DEVICE_DT_GET(DT_NODELABEL(uart1));
-
-/* Estado atual da placa:
- * Mestre inicia como EMISSOR (true); Escravo inicia como RECEPTOR (false) */
-static volatile bool modo_emissor = MESTRE;
-
-/* Buffers de montagem de pacote (UART0 quando Emissor, UART1 quando Receptor) */
-static uint8_t tx_pc_buf[PACKET_SIZE];
-static uint8_t tx_pc_idx = 0;
-
-static uint8_t rx_pkt_buf[PACKET_SIZE];
-static uint8_t rx_pkt_idx = 0;
-
-/* Fila de pacotes recebidos da outra placa para processar no main() */
-K_MSGQ_DEFINE(pkt_queue, PACKET_SIZE, 8, 1);
-
-/* Semáforos de sincronismo entre ISR e main() */
-K_SEM_DEFINE(sem_ack_recebido, 0, 1);
-K_SEM_DEFINE(sem_escravo_trocou, 0, 1);
-
-/* Estado atual do LED RGB (0 a 255) e temporização */
-static uint8_t val_r = 0;
-static uint8_t val_g = 0;
-static uint8_t val_b = 0;
-static bool led_ligado = false;
-static uint32_t intervalo_pisca_ms = 0;
+/* Comandos internos de sincronia entre as placas (UART1) */
+#define CMD_TROCAR      0xFE  /* Mestre avisa: "Vamos trocar de papel" */
+#define CMD_ACK         0xFF  /* Escravo responde: "Ok, já troquei" */
 
 /* =========================================================================
- * CÁLCULO DE CRC-8 (Polinômio 0x07, Init 0x00, MSB-first)
+ * 2. HARDWARE E VARIÁVEIS DE ESTADO
+ * ========================================================================= */
+static const struct device *const uart0 = DEVICE_DT_GET(DT_NODELABEL(uart0)); /* PC */
+static const struct device *const uart1 = DEVICE_DT_GET(DT_NODELABEL(uart1)); /* Outra Placa */
+
+/* Papel atual: Mestre começa enviando (true), Escravo começa recebendo (false) */
+static volatile bool modo_emissor = SOU_MESTRE;
+
+/* Buffer compartilhado para montar os 6 bytes (usado na UART0 ou UART1) */
+static uint8_t buf[PACKET_SIZE];
+static uint8_t idx = 0;
+
+/* Fila que entrega pacotes completos da interrupção para o main() */
+K_MSGQ_DEFINE(fila_pacotes, PACKET_SIZE, 8, 1);
+
+/* Semáforos para avisar o main() que houve troca de estado */
+K_SEM_DEFINE(sem_ack, 0, 1);
+K_SEM_DEFINE(sem_troca_escravo, 0, 1);
+
+/* Estado atual do LED RGB */
+static uint8_t cor_r = 0, cor_g = 0, cor_b = 0;
+static bool led_aceso = false;
+static uint32_t tempo_pisca_ms = 0;
+
+/* =========================================================================
+ * 3. CONTROLE DO LED RGB (PWM) E PISCA-PISCA
+ * ========================================================================= */
+static void atualizar_leds(bool ligar)
+{
+	led_aceso = ligar;
+
+	/* Se ligar == true, aplica o brilho (256 garante 100% no PWM de módulo 255) */
+	uint16_t r = ligar ? (cor_r == 255 ? 256 : cor_r) : 0;
+	uint16_t g = ligar ? (cor_g == 255 ? 256 : cor_g) : 0;
+	uint16_t b = ligar ? (cor_b == 255 ? 256 : cor_b) : 0;
+
+	pwm_tpm_CnV(TPM2, 0, r); /* Vermelho: PTB18 */
+	pwm_tpm_CnV(TPM2, 1, g); /* Verde:    PTB19 */
+	pwm_tpm_CnV(TPM0, 1, b); /* Azul:     PTD1  */
+}
+
+/* Tarefa agendada que inverte o LED automaticamente no modo pisca */
+static void tarefa_pisca(struct k_work *work)
+{
+	if (tempo_pisca_ms > 0) {
+		atualizar_leds(!led_aceso);
+		k_work_reschedule(k_work_delayable_from_work(work), K_MSEC(tempo_pisca_ms));
+	}
+}
+K_WORK_DELAYABLE_DEFINE(work_pisca, tarefa_pisca);
+
+/* =========================================================================
+ * 4. VALIDAÇÃO (CRC-8) E TIMEOUT DE RECEPÇÃO
  * ========================================================================= */
 static uint8_t calcular_crc8(const uint8_t *dados, size_t len)
 {
 	uint8_t crc = 0x00;
-
 	for (size_t i = 0; i < len; i++) {
 		crc ^= dados[i];
 		for (uint8_t bit = 0; bit < 8; bit++) {
-			if (crc & 0x80) {
-				crc = (crc << 1) ^ 0x07;
-			} else {
-				crc <<= 1;
-			}
+			crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1);
 		}
 	}
-
 	return crc;
 }
 
-/* =========================================================================
- * CONTROLE PWM DO LED RGB E PISCA-PISCA
- * ========================================================================= */
-static uint16_t ajustar_duty(uint8_t intensidade)
-{
-	return (intensidade == 255) ? (PWM_MODULO + 1) : intensidade;
-}
-
-static void atualizar_leds(bool ligar)
-{
-	led_ligado = ligar;
-
-	if (ligar) {
-		pwm_tpm_CnV(RED_TPM,   RED_CH,   ajustar_duty(val_r));
-		pwm_tpm_CnV(GREEN_TPM, GREEN_CH, ajustar_duty(val_g));
-		pwm_tpm_CnV(BLUE_TPM,  BLUE_CH,  ajustar_duty(val_b));
-	} else {
-		pwm_tpm_CnV(RED_TPM,   RED_CH,   0);
-		pwm_tpm_CnV(GREEN_TPM, GREEN_CH, 0);
-		pwm_tpm_CnV(BLUE_TPM,  BLUE_CH,  0);
-	}
-}
-
-static void blink_work_cb(struct k_work *work)
-{
-	if (intervalo_pisca_ms > 0) {
-		atualizar_leds(!led_ligado);
-		k_work_reschedule(k_work_delayable_from_work(work), K_MSEC(intervalo_pisca_ms));
-	}
-}
-
-K_WORK_DELAYABLE_DEFINE(blink_work, blink_work_cb);
-
-/* =========================================================================
- * TIMEOUT PARA PACOTES TRUNCADOS (Menos de 6 bytes recebidos em 50 ms)
- * ========================================================================= */
-static void rx_timeout_cb(struct k_timer *timer)
+/* Se demorar mais de 50ms entre um byte e outro, descarta o pacote incompleto */
+static void timeout_cb(struct k_timer *timer)
 {
 	ARG_UNUSED(timer);
-
-	unsigned int key = irq_lock();
-	tx_pc_idx = 0;
-	rx_pkt_idx = 0;
-	irq_unlock(key);
+	idx = 0;
 }
-
-K_TIMER_DEFINE(rx_timeout_timer, rx_timeout_cb, NULL);
+K_TIMER_DEFINE(timer_rx, timeout_cb, NULL);
 
 /* =========================================================================
- * INTERRUPÇÃO DA UART0 (PC -> Placa Emissora -> UART1)
- * Lê 6 bytes enviados pelo PC e encaminha o pacote completo para a outra placa
+ * 5. INTERRUPÇÕES DAS UARTS
  * ========================================================================= */
+
+/* UART0 (PC -> Placa): Lê 6 bytes do computador e repassa para a outra placa */
 static void uart0_cb(const struct device *dev, void *user_data)
 {
 	ARG_UNUSED(user_data);
-	uint8_t c;
+	uint8_t byte;
 
-	if (!uart_irq_update(dev)) {
+	if (!uart_irq_update(dev) || !uart_irq_rx_ready(dev)) {
 		return;
 	}
 
-	uart_err_check(dev);
+	while (uart_fifo_read(dev, &byte, 1) == 1) {
+		if (!modo_emissor) {
+			continue; /* Se estiver no modo Receptor, ignora o PC */
+		}
 
-	if (uart_irq_rx_ready(dev)) {
-		while (uart_fifo_read(dev, &c, 1) == 1) {
-			/* Ignora dados do PC se não estiver no modo EMISSOR */
-			if (!modo_emissor) {
-				continue;
+		buf[idx++] = byte;
+
+		if (idx == PACKET_SIZE) {
+			k_timer_stop(&timer_rx);
+			idx = 0;
+			/* Envia os 6 bytes completos para a outra placa via UART1 */
+			for (int i = 0; i < PACKET_SIZE; i++) {
+				uart_poll_out(uart1, buf[i]);
 			}
-
-			unsigned int key = irq_lock();
-			tx_pc_buf[tx_pc_idx++] = c;
-
-			if (tx_pc_idx == PACKET_SIZE) {
-				k_timer_stop(&rx_timeout_timer);
-				tx_pc_idx = 0;
-				irq_unlock(key);
-
-				/* Envia os 6 bytes do pacote para a placa receptora via UART1 */
-				for (int i = 0; i < PACKET_SIZE; i++) {
-					uart_poll_out(uart1, tx_pc_buf[i]);
-				}
-			} else {
-				k_timer_start(&rx_timeout_timer, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
-				irq_unlock(key);
-			}
+		} else {
+			k_timer_start(&timer_rx, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
 		}
 	}
 }
 
-/* =========================================================================
- * INTERRUPÇÃO DA UART1 (Comunicação entre as Placas)
- * Gerencia o Handshake (CMD_TROCAR / CMD_ACK) e recebe os 6 bytes no Receptor
- * ========================================================================= */
-static void uart1_isr_wrapper(const void *arg)
+/* UART1 (Placa <-> Placa): Trata sincronismo e recebe pacotes RGB */
+static void uart1_isr(const void *arg)
 {
 	ARG_UNUSED(arg);
+	uint8_t byte;
 
-	if (uart_irq_rx_ready(uart1)) {
-		uint8_t c;
-		while (uart_fifo_read(uart1, &c, 1) > 0) {
+	if (!uart_irq_rx_ready(uart1)) {
+		return;
+	}
 
-			/* 1. ESCRAVO recebe pedido de troca fora de um pacote em andamento */
-			if (!MESTRE && rx_pkt_idx == 0 && c == CMD_TROCAR) {
-				k_timer_stop(&rx_timeout_timer);
-				tx_pc_idx = 0;
-				modo_emissor = !modo_emissor;
-				uart_poll_out(uart1, CMD_ACK);
-				k_sem_give(&sem_escravo_trocou);
-				continue;
-			}
+	while (uart_fifo_read(uart1, &byte, 1) > 0) {
+		/* A) Escravo recebeu ordem de troca do Mestre */
+		if (!SOU_MESTRE && idx == 0 && byte == CMD_TROCAR) {
+			k_timer_stop(&timer_rx);
+			modo_emissor = !modo_emissor;
+			uart_poll_out(uart1, CMD_ACK); /* Confirma troca ao Mestre */
+			k_sem_give(&sem_troca_escravo);
+			continue;
+		}
 
-			/* 2. MESTRE recebe confirmação ACK do Escravo */
-			if (MESTRE && rx_pkt_idx == 0 && c == CMD_ACK) {
-				k_sem_give(&sem_ack_recebido);
-				continue;
-			}
+		/* B) Mestre recebeu confirmação (ACK) do Escravo */
+		if (SOU_MESTRE && idx == 0 && byte == CMD_ACK) {
+			k_sem_give(&sem_ack);
+			continue;
+		}
 
-			/* 3. Recepção de pacote de 6 bytes quando está no modo RECEPTOR */
-			if (!modo_emissor) {
-				unsigned int key = irq_lock();
-				rx_pkt_buf[rx_pkt_idx++] = c;
+		/* C) Recepção de pacote RGB (apenas quando estiver no modo Receptor) */
+		if (!modo_emissor) {
+			buf[idx++] = byte;
 
-				if (rx_pkt_idx == PACKET_SIZE) {
-					k_timer_stop(&rx_timeout_timer);
-					rx_pkt_idx = 0;
-					irq_unlock(key);
-
-					/* Envia o pacote completo para processamento no main() */
-					k_msgq_put(&pkt_queue, rx_pkt_buf, K_NO_WAIT);
-				} else {
-					k_timer_start(&rx_timeout_timer, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
-					irq_unlock(key);
-				}
+			if (idx == PACKET_SIZE) {
+				k_timer_stop(&timer_rx);
+				idx = 0;
+				k_msgq_put(&fila_pacotes, buf, K_NO_WAIT); /* Entrega ao main() */
+			} else {
+				k_timer_start(&timer_rx, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
 			}
 		}
 	}
 }
 
 /* =========================================================================
- * VALIDAÇÃO (ID e CRC-8) E EXECUÇÃO DAS AÇÕES NO LED RGB
+ * 6. PROCESSAMENTO DO PACOTE E LOOP PRINCIPAL
  * ========================================================================= */
-static void processar_pacote(const uint8_t pkt[PACKET_SIZE])
+static void executar_pacote(const uint8_t pkt[PACKET_SIZE])
 {
-	uint8_t id    = pkt[0];
-	uint8_t r     = pkt[1];
-	uint8_t g     = pkt[2];
-	uint8_t b     = pkt[3];
-	uint8_t acao  = pkt[4];
-	uint8_t check = pkt[5];
-
-	/* 1. Validação do ID */
-	if (id != DEVICE_ID) {
-		printk("[RECEPTOR] Erro: ID invalido (0x%02X)\r\n", id);
+	/* Valida ID e CRC-8 antes de qualquer ação */
+	if (pkt[0] != DEVICE_ID) {
+		printk("Erro: ID invalido (0x%02X)\r\n", pkt[0]);
+		return;
+	}
+	if (pkt[5] != calcular_crc8(pkt, 5)) {
+		printk("Erro: CRC-8 incorreto (esperado 0x%02X)\r\n", calcular_crc8(pkt, 5));
 		return;
 	}
 
-	/* 2. Validação do CRC-8 sobre os 5 primeiros bytes */
-	uint8_t crc_esperado = calcular_crc8(pkt, PACKET_SIZE - 1);
-	if (check != crc_esperado) {
-		printk("[RECEPTOR] Erro: CRC-8 incorreto (recebido 0x%02X, esperado 0x%02X)\r\n",
-		       check, crc_esperado);
-		return;
+	/* Para qualquer pisca-pisca anterior */
+	k_work_cancel_delayable(&work_pisca);
+	tempo_pisca_ms = 0;
+
+	uint8_t acao = pkt[4];
+	if (acao == ACT_LIGAR || acao == ACT_PISCA_1S || acao == ACT_PISCA_2S ||
+	   (acao == ACT_TOGGLE && (pkt[1] || pkt[2] || pkt[3]))) {
+		cor_r = pkt[1];
+		cor_g = pkt[2];
+		cor_b = pkt[3];
 	}
 
-	k_work_cancel_delayable(&blink_work);
-	intervalo_pisca_ms = 0;
-
-	/* 3. Execução da Ação no LED RGB */
 	switch (acao) {
 	case ACT_LIGAR:
-		val_r = r;
-		val_g = g;
-		val_b = b;
 		atualizar_leds(true);
-		printk("[RECEPTOR] OK: LIGAR PWM (R=%u G=%u B=%u)\r\n", val_r, val_g, val_b);
+		printk("OK: LIGAR (R=%u G=%u B=%u)\r\n", cor_r, cor_g, cor_b);
 		break;
-
 	case ACT_DESLIGAR:
 		atualizar_leds(false);
-		printk("[RECEPTOR] OK: DESLIGAR\r\n");
+		printk("OK: DESLIGAR\r\n");
 		break;
-
 	case ACT_TOGGLE:
-		if (r > 0 || g > 0 || b > 0) {
-			val_r = r;
-			val_g = g;
-			val_b = b;
-		}
-		atualizar_leds(!led_ligado);
-		printk("[RECEPTOR] OK: TOGGLE -> %s (R=%u G=%u B=%u)\r\n",
-		       led_ligado ? "LIGADO" : "DESLIGADO", val_r, val_g, val_b);
+		atualizar_leds(!led_aceso);
+		printk("OK: TOGGLE -> %s\r\n", led_aceso ? "LIGADO" : "DESLIGADO");
 		break;
-
 	case ACT_PISCA_1S:
-		val_r = r;
-		val_g = g;
-		val_b = b;
-		intervalo_pisca_ms = 1000;
-		atualizar_leds(true);
-		k_work_reschedule(&blink_work, K_MSEC(intervalo_pisca_ms));
-		printk("[RECEPTOR] OK: PISCA 1s PWM (R=%u G=%u B=%u)\r\n", val_r, val_g, val_b);
-		break;
-
 	case ACT_PISCA_2S:
-		val_r = r;
-		val_g = g;
-		val_b = b;
-		intervalo_pisca_ms = 2000;
+		tempo_pisca_ms = (acao == ACT_PISCA_1S) ? 1000 : 2000;
 		atualizar_leds(true);
-		k_work_reschedule(&blink_work, K_MSEC(intervalo_pisca_ms));
-		printk("[RECEPTOR] OK: PISCA 2s PWM (R=%u G=%u B=%u)\r\n", val_r, val_g, val_b);
+		k_work_reschedule(&work_pisca, K_MSEC(tempo_pisca_ms));
+		printk("OK: PISCA %us (R=%u G=%u B=%u)\r\n", tempo_pisca_ms / 1000, cor_r, cor_g, cor_b);
 		break;
-
 	default:
-		printk("[RECEPTOR] Erro: Acao desconhecida (0x%02X)\r\n", acao);
-		break;
+		printk("Erro: Acao invalida (0x%02X)\r\n", acao);
 	}
 }
 
-static void imprimir_status(void)
+static void mostrar_status(void)
 {
-	if (modo_emissor) {
-		printk("\r\n[%s] MODO: EMISSOR  -> Envie 6 bytes (ID|R|G|B|ACAO|CRC) pela serial:\r\n",
-		       MESTRE ? "MESTRE" : "ESCRAVO");
-	} else {
-		printk("\r\n[%s] MODO: RECEPTOR -> Aguardando pacote RGB da outra placa...\r\n",
-		       MESTRE ? "MESTRE" : "ESCRAVO");
-	}
+	printk("\r\n[%s] MODO: %s\r\n",
+	       SOU_MESTRE ? "MESTRE" : "ESCRAVO",
+	       modo_emissor ? "EMISSOR (Envie 6 bytes)" : "RECEPTOR (Aguardando...)");
 }
 
 int main(void)
 {
-	/* Inicialização dos Timers TPM para PWM RGB */
-	if (!pwm_tpm_Init(TPM2, TPM_PLLFLL, PWM_MODULO, TPM_CLK, PS_128, EDGE_PWM) ||
-	    !pwm_tpm_Init(TPM0, TPM_PLLFLL, PWM_MODULO, TPM_CLK, PS_128, EDGE_PWM)) {
-		printk("Erro ao inicializar timers TPM!\r\n");
-		return -EIO;
-	}
-
-	if (!pwm_tpm_Ch_Init(RED_TPM,   RED_CH,   TPM_PWM_L, GPIOB, 18) ||
-	    !pwm_tpm_Ch_Init(GREEN_TPM, GREEN_CH, TPM_PWM_L, GPIOB, 19) ||
-	    !pwm_tpm_Ch_Init(BLUE_TPM,  BLUE_CH,  TPM_PWM_L, GPIOD, 1)) {
-		printk("Erro ao inicializar canais PWM RGB!\r\n");
-		return -EIO;
-	}
-
+	/* Inicializa timers e canais PWM dos 3 LEDs (Vermelho, Verde, Azul) */
+	pwm_tpm_Init(TPM2, TPM_PLLFLL, 255, TPM_CLK, PS_128, EDGE_PWM);
+	pwm_tpm_Init(TPM0, TPM_PLLFLL, 255, TPM_CLK, PS_128, EDGE_PWM);
+	pwm_tpm_Ch_Init(TPM2, 0, TPM_PWM_L, GPIOB, 18);
+	pwm_tpm_Ch_Init(TPM2, 1, TPM_PWM_L, GPIOB, 19);
+	pwm_tpm_Ch_Init(TPM0, 1, TPM_PWM_L, GPIOD, 1);
 	atualizar_leds(false);
 
-	/* Verificação e configuração da UART0 e UART1 */
-	if (!device_is_ready(uart0) || !device_is_ready(uart1)) {
-		printk("Erro: UART0 ou UART1 nao estao prontas!\r\n");
-		return -ENODEV;
-	}
-
-	const struct uart_config uart_cfg = {
-		.baudrate  = 115200,
-		.parity    = UART_CFG_PARITY_NONE,
-		.stop_bits = UART_CFG_STOP_BITS_1,
-		.data_bits = UART_CFG_DATA_BITS_8,
-		.flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
-	};
-	uart_configure(uart0, &uart_cfg);
-
+	/* Configura interrupção da UART0 (PC) */
 	uart_irq_callback_user_data_set(uart0, uart0_cb, NULL);
 	uart_irq_rx_enable(uart0);
 
-	IRQ_CONNECT(UART1_IRQn, 0, uart1_isr_wrapper, NULL, 0);
+	/* Configura interrupção da UART1 (Comunicação entre placas) */
+	IRQ_CONNECT(UART1_IRQn, 0, uart1_isr, NULL, 0);
 	irq_enable(UART1_IRQn);
 	UART1->C2 |= UART_C2_RIE_MASK;
 
-	printk("\r\n=== Sistema Mestre-Escravo RGB (PWM + CRC-8) Iniciado ===\r\n");
-	imprimir_status();
+	mostrar_status();
 
 	uint8_t pacote[PACKET_SIZE];
 	int64_t proxima_troca = k_uptime_get() + 5000;
 
 	while (1) {
-		/* Verifica se chegou algum pacote RGB na fila (aguarda até 50 ms) */
-		if (k_msgq_get(&pkt_queue, pacote, K_MSEC(50)) == 0) {
-			processar_pacote(pacote);
+		/* 1. Se chegou pacote RGB na fila, executa a ação no LED */
+		if (k_msgq_get(&fila_pacotes, pacote, K_MSEC(50)) == 0) {
+			executar_pacote(pacote);
 		}
 
-		/* Se for o MESTRE, verifica se já passaram os 5 segundos para trocar */
-		if (MESTRE && k_uptime_get() >= proxima_troca) {
-			unsigned int key = irq_lock();
-			tx_pc_idx = 0;
-			rx_pkt_idx = 0;
-			irq_unlock(key);
-
-			k_sem_reset(&sem_ack_recebido);
+		/* 2. MESTRE: A cada 5 segundos pede troca ao Escravo e aguarda ACK */
+		if (SOU_MESTRE && k_uptime_get() >= proxima_troca) {
+			idx = 0;
+			k_sem_reset(&sem_ack);
 			uart_poll_out(uart1, CMD_TROCAR);
 
-			/* Aguarda até 500 ms pelo ACK do Escravo */
-			if (k_sem_take(&sem_ack_recebido, K_MSEC(500)) == 0) {
+			if (k_sem_take(&sem_ack, K_MSEC(500)) == 0) {
 				modo_emissor = !modo_emissor;
-				imprimir_status();
+				mostrar_status();
 			} else {
-				printk("\r\n[MESTRE] AVISO: Escravo nao respondeu ACK! Mantendo estado.\r\n");
+				printk("[MESTRE] Sem resposta do Escravo!\r\n");
 			}
-
 			proxima_troca = k_uptime_get() + 5000;
 		}
 
-		/* Se for o ESCRAVO, verifica se o Mestre ordenou a troca */
-		if (!MESTRE && k_sem_take(&sem_escravo_trocou, K_NO_WAIT) == 0) {
-			imprimir_status();
+		/* 3. ESCRAVO: Apenas exibe o novo status quando o Mestre mandar trocar */
+		if (!SOU_MESTRE && k_sem_take(&sem_troca_escravo, K_NO_WAIT) == 0) {
+			mostrar_status();
 		}
 	}
-
-	return 0;
 }
