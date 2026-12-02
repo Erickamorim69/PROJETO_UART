@@ -1,13 +1,22 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/uart.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/printk.h>
 #include <stdbool.h>
 #include "pwm_z42.h"
 
+#if !defined(PLACA1) && !defined(PLACA2)
+#error "Defina PLACA1 ou PLACA2 antes de compilar!"
+#endif
+
 /* =========================================================================
  * 1. CONFIGURAÇÕES GERAIS
  * ========================================================================= */
-#define SOU_MESTRE      true  /* true = Placa 1 (Mestre) | false = Placa 2 (Escravo) */
+#if defined(PLACA1)
+	#define SOU_MESTRE      true
+#elif defined(PLACA2)
+	#define SOU_MESTRE      false  /* true = Placa 1 (Mestre) | false = Placa 2 (Escravo) */
+#endif
 
 #define DEVICE_ID       0x01  /* Endereço desta placa no protocolo */
 #define PACKET_SIZE     6     /* Tamanho fixo do pacote: [ID, R, G, B, AÇÃO, CRC] */
@@ -23,6 +32,15 @@
 /* Comandos internos de sincronia entre as placas (UART1) */
 #define CMD_TROCAR      0xFE  /* Mestre avisa: "Vamos trocar de papel" */
 #define CMD_ACK         0xFF  /* Escravo responde: "Ok, já troquei" */
+
+static const struct device *port_a = DEVICE_DT_GET(DT_NODELABEL(gpioa));
+
+
+#define PIN_BOTAO         13  // PTA13 (J2-2) - Botão de Sincronizacao (ligado ao GND)
+
+
+volatile bool acao_botao_rodando = false;
+
 
 /* =========================================================================
  * 2. HARDWARE E VARIÁVEIS DE ESTADO
@@ -252,10 +270,15 @@ int main(void)
 	irq_enable(UART1_IRQn);
 	UART1->C2 |= UART_C2_RIE_MASK;
 
+	// Configura botão de sincronizacao (PTA13 ligado ao GND)
+    gpio_pin_configure(port_a, PIN_BOTAO, GPIO_INPUT | GPIO_PULL_UP);
+
+
 	mostrar_status();
 
 	uint8_t pacote[PACKET_SIZE];
-	int64_t proxima_troca = k_uptime_get() + 5000;
+	
+	bool botao_anterior = true; /* true = solto (pull-up) */
 
 	while (1) {
 		/* 1. Se chegou pacote RGB na fila, executa a ação no LED */
@@ -263,20 +286,26 @@ int main(void)
 			executar_pacote(pacote);
 		}
 
-		/* 2. MESTRE: A cada 5 segundos pede troca ao Escravo e aguarda ACK */
-		if (SOU_MESTRE && k_uptime_get() >= proxima_troca) {
-			idx = 0;
-			k_sem_reset(&sem_ack);
-			uart_poll_out(uart1, CMD_TROCAR);
+		/* 2. MESTRE: Detecta apenas o instante em que o botão foi pressionado */
+		bool botao_atual = (gpio_pin_get(port_a, PIN_BOTAO) != 0);
 
-			if (k_sem_take(&sem_ack, K_MSEC(500)) == 0) {
-				modo_emissor = !modo_emissor;
-				mostrar_status();
-			} else {
-				printk("[MESTRE] Sem resposta do Escravo!\r\n");
+		if (SOU_MESTRE && botao_anterior && !botao_atual) {
+			k_msleep(20); /* Debounce simples */
+			if (gpio_pin_get(port_a, PIN_BOTAO) == 0) {
+				printk("\r\nAviso: botao pressionado.\r\n");
+				idx = 0;
+				k_sem_reset(&sem_ack);
+				uart_poll_out(uart1, CMD_TROCAR);
+
+				if (k_sem_take(&sem_ack, K_MSEC(500)) == 0) {
+					modo_emissor = !modo_emissor;
+					mostrar_status();
+				} else {
+					printk("[MESTRE] Sem resposta do Escravo!\r\n");
+				}
 			}
-			proxima_troca = k_uptime_get() + 5000;
 		}
+		botao_anterior = botao_atual;
 
 		/* 3. ESCRAVO: Apenas exibe o novo status quando o Mestre mandar trocar */
 		if (!SOU_MESTRE && k_sem_take(&sem_troca_escravo, K_NO_WAIT) == 0) {
