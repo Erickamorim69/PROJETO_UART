@@ -1,0 +1,4 @@
+Hello! I'm your echo bot.
+Tell me something and press enter:
+---- Mensagem codificada UTF8 enviada: "frase curta para teste\r" ----
+Echo: frase curta para teste

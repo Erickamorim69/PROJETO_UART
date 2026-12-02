@@ -1,0 +1,58 @@
+shape: sequence_diagram
+
+# Definição dos participantes (atores e módulos do sistema)
+user: Usuário / Terminal
+uart: Driver UART (Hardware)
+isr: serial_cb (ISR)
+msgq: uart_msgq (Fila RTOS)
+main: main() (Thread Principal)
+
+# 1. Fase de Inicialização
+Inicialização: {
+  main -> uart: device_is_ready(uart_dev)
+  uart -> main: true
+
+  main -> uart: uart_irq_callback_user_data_set(serial_cb)
+  main -> uart: uart_irq_rx_enable()
+
+  main -> uart: print_uart("Hello! I'm your echo bot...")
+  uart -> user: Exibe banner inicial
+}
+
+# 2. Thread principal entra em estado de espera (bloqueada)
+main -> msgq: k_msgq_get(&uart_msgq, K_FOREVER)
+msgq."Thread suspensa aguardando dados"
+
+# 3. Fluxo de Recebimento via Interrupção (Assíncrono)
+Loop de Digitação e Interrupção: {
+  user -> uart: Envia caracteres (ex: "Oi\n")
+  uart -> isr: Dispara IRQ RX
+
+  isr -> uart: uart_irq_update() & uart_irq_rx_ready()
+
+  Loop Leitura FIFO: {
+    isr -> uart: uart_fifo_read(uart_dev, &c, 1)
+    uart -> isr: Retorna byte 'c'
+
+    Se caractere comum: {
+      isr -> isr: rx_buf[rx_buf_pos++] = c
+    }
+
+    Se fim de linha ('\n' ou '\r'): {
+      isr -> isr: rx_buf[rx_buf_pos] = '\0'
+      isr -> msgq: k_msgq_put(&uart_msgq, &rx_buf, K_NO_WAIT)
+      isr -> isr: rx_buf_pos = 0
+    }
+  }
+}
+
+# 4. Retomada da Thread Principal e Resposta (Echo)
+Processamento e Resposta: {
+  msgq -> main: Desbloqueia e entrega tx_buf ("Oi")
+  
+  main -> uart: print_uart("Echo: ")
+  main -> uart: print_uart(tx_buf)
+  main -> uart: print_uart("\r\n")
+  
+  uart -> user: Exibe "Echo: Oi"
+}
