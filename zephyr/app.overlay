@@ -4,7 +4,11 @@
 	};
 };
 
-&dma0 {
+&edma0 {
+	status = "okay";
+};
+
+&dmamux0 {
 	status = "okay";
 };
 
@@ -13,4 +17,9 @@
 	current-speed = <115200>;
 	pinctrl-0 = <&uart1_default>;
 	pinctrl-names = "default";
+
+	/* Canal 0 = TX (fonte DMAMUX 5), Canal 1 = RX (fonte DMAMUX 4) */
+	dmas = <&edma0 0 5>,
+	       <&edma0 1 4>;
+	dma-names = "tx", "rx";
 };
