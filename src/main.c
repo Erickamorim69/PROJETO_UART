@@ -4,12 +4,21 @@
 #include <stdbool.h>
 #include "pwm_z42.h"
 
+#if !defined(PLACA1) && !defined(PLACA2)
+#error "Defina PLACA1 ou PLACA2 antes de compilar!"
+#endif
+
 /* =========================================================================
  * 1. CONFIGURAÇÕES GERAIS
  * ========================================================================= */
-#define SOU_MESTRE      true  /* true = Placa 1 (Mestre) | false = Placa 2 (Escravo) */
+#if defined(PLACA1)
+	#define SOU_MESTRE      true
+	#define DEVICE_ID       0x01  /* Endereço da Placa 1 */
+#elif defined(PLACA2)
+	#define SOU_MESTRE      false /* true = Placa 1 (Mestre) | false = Placa 2 (Escravo) */
+	#define DEVICE_ID       0x02  /* Endereço da Placa 2 */
+#endif
 
-#define DEVICE_ID       0x01  /* Endereço desta placa no protocolo */
 #define PACKET_SIZE     6     /* Tamanho fixo do pacote: [ID, R, G, B, AÇÃO, CRC] */
 #define RX_TIMEOUT_MS   50    /* Tempo máximo para completar os 6 bytes */
 
@@ -28,14 +37,17 @@
  * 2. HARDWARE E VARIÁVEIS DE ESTADO
  * ========================================================================= */
 static const struct device *const uart0 = DEVICE_DT_GET(DT_NODELABEL(uart0)); /* PC */
-static const struct device *const uart1 = DEVICE_DT_GET(DT_NODELABEL(uart1)); /* Outra Placa */
+static const struct device *const uart1 = DEVICE_DT_GET(DT_NODELABEL(uart1)); /* Barramento Único */
 
 /* Papel atual: Mestre começa enviando (true), Escravo começa recebendo (false) */
 static volatile bool modo_emissor = SOU_MESTRE;
 
-/* Buffer compartilhado para montar os 6 bytes (usado na UART0 ou UART1) */
-static uint8_t buf[PACKET_SIZE];
-static uint8_t idx = 0;
+/* Buffers separados para evitar conflito entre PC (UART0) e Barramento (UART1) */
+static uint8_t buf_pc[PACKET_SIZE];
+static uint8_t idx_pc = 0;
+
+static uint8_t buf_bus[PACKET_SIZE];
+static volatile uint8_t idx_bus = 0;
 
 /* Fila que entrega pacotes completos da interrupção para o main() */
 K_MSGQ_DEFINE(fila_pacotes, PACKET_SIZE, 8, 1);
@@ -91,19 +103,48 @@ static uint8_t calcular_crc8(const uint8_t *dados, size_t len)
 	return crc;
 }
 
-/* Se demorar mais de 50ms entre um byte e outro, descarta o pacote incompleto */
-static void timeout_cb(struct k_timer *timer)
+/* Se demorar mais de 50ms entre um byte e outro no barramento, descarta */
+static void timeout_bus_cb(struct k_timer *timer)
 {
 	ARG_UNUSED(timer);
-	idx = 0;
+	idx_bus = 0;
 }
-K_TIMER_DEFINE(timer_rx, timeout_cb, NULL);
+K_TIMER_DEFINE(timer_rx_bus, timeout_bus_cb, NULL);
+
+static void timeout_pc_cb(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+	idx_pc = 0;
+}
+K_TIMER_DEFINE(timer_rx_pc, timeout_pc_cb, NULL);
 
 /* =========================================================================
- * 5. INTERRUPÇÕES DAS UARTS
+ * 5. TRANSMISSÃO HALF-DUPLEX (SEM ECO LOCAL) E INTERRUPÇÕES DAS UARTS
  * ========================================================================= */
+static void uart1_enviar_bytes(const uint8_t *dados, size_t len)
+{
+	UART1->C2 &= ~UART_C2_RIE_MASK;   /* Desabilita interrupção de RX */
+	UART1->C3 |= UART_C3_TXDIR_MASK;  /* Pino TX assume como saída no barramento */
 
-/* UART0 (PC -> Placa): Lê 6 bytes do computador e repassa para a outra placa */
+	for (size_t i = 0; i < len; i++) {
+		uart_poll_out(uart1, dados[i]);
+	}
+
+	/* Aguarda o stop bit sair fisicamente antes de soltar a linha */
+	while (!(UART1->S1 & UART_S1_TC_MASK)) {
+	}
+
+	UART1->C3 &= ~UART_C3_TXDIR_MASK; /* Libera o barramento (volta para Hi-Z) */
+
+	/* Limpa eventual byte residual no buffer de recepção */
+	while (UART1->S1 & (UART_S1_RDRF_MASK | UART_S1_OR_MASK | UART_S1_FE_MASK | UART_S1_NF_MASK)) {
+		(void)UART1->D;
+	}
+
+	UART1->C2 |= UART_C2_RIE_MASK;    /* Reabilita interrupção de RX */
+}
+
+/* UART0 (PC -> Placa): Lê 6 bytes do computador e repassa ao barramento */
 static void uart0_cb(const struct device *dev, void *user_data)
 {
 	ARG_UNUSED(user_data);
@@ -115,61 +156,67 @@ static void uart0_cb(const struct device *dev, void *user_data)
 
 	while (uart_fifo_read(dev, &byte, 1) == 1) {
 		if (!modo_emissor) {
+			idx_pc = 0;
 			continue; /* Se estiver no modo Receptor, ignora o PC */
 		}
 
-		buf[idx++] = byte;
+		buf_pc[idx_pc++] = byte;
 
-		if (idx == PACKET_SIZE) {
-			k_timer_stop(&timer_rx);
-			idx = 0;
-			/* Envia os 6 bytes completos para a outra placa via UART1 */
-			for (int i = 0; i < PACKET_SIZE; i++) {
-				uart_poll_out(uart1, buf[i]);
-			}
+		if (idx_pc == PACKET_SIZE) {
+			k_timer_stop(&timer_rx_pc);
+			idx_pc = 0;
+			uart1_enviar_bytes(buf_pc, PACKET_SIZE);
 		} else {
-			k_timer_start(&timer_rx, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
+			k_timer_start(&timer_rx_pc, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
 		}
 	}
 }
 
-/* UART1 (Placa <-> Placa): Trata sincronismo e recebe pacotes RGB */
+/* UART1 (Barramento Único): Trata sincronismo e recebe pacotes RGB */
 static void uart1_isr(const void *arg)
 {
 	ARG_UNUSED(arg);
-	uint8_t byte;
+	uint8_t s1 = UART1->S1;
 
-	if (!uart_irq_rx_ready(uart1)) {
+	/* Limpa flags de erro (Overrun/Framing/Noise) para não travar o receptor Kinetis */
+	if (s1 & (UART_S1_OR_MASK | UART_S1_FE_MASK | UART_S1_NF_MASK)) {
+		(void)UART1->D;
+		idx_bus = 0;
 		return;
 	}
 
-	while (uart_fifo_read(uart1, &byte, 1) > 0) {
-		/* A) Escravo recebeu ordem de troca do Mestre */
-		if (!SOU_MESTRE && idx == 0 && byte == CMD_TROCAR) {
-			k_timer_stop(&timer_rx);
-			modo_emissor = !modo_emissor;
-			uart_poll_out(uart1, CMD_ACK); /* Confirma troca ao Mestre */
-			k_sem_give(&sem_troca_escravo);
-			continue;
-		}
+	if (!(s1 & UART_S1_RDRF_MASK)) {
+		return;
+	}
 
-		/* B) Mestre recebeu confirmação (ACK) do Escravo */
-		if (SOU_MESTRE && idx == 0 && byte == CMD_ACK) {
-			k_sem_give(&sem_ack);
-			continue;
-		}
+	uint8_t byte = UART1->D;
 
-		/* C) Recepção de pacote RGB (apenas quando estiver no modo Receptor) */
-		if (!modo_emissor) {
-			buf[idx++] = byte;
+	/* A) Escravo recebeu ordem de troca do Mestre */
+	if (!SOU_MESTRE && idx_bus == 0 && byte == CMD_TROCAR) {
+		k_timer_stop(&timer_rx_bus);
+		modo_emissor = !modo_emissor;
+		uint8_t ack = CMD_ACK;
+		uart1_enviar_bytes(&ack, 1); /* Confirma troca sem gerar eco */
+		k_sem_give(&sem_troca_escravo);
+		return;
+	}
 
-			if (idx == PACKET_SIZE) {
-				k_timer_stop(&timer_rx);
-				idx = 0;
-				k_msgq_put(&fila_pacotes, buf, K_NO_WAIT); /* Entrega ao main() */
-			} else {
-				k_timer_start(&timer_rx, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
-			}
+	/* B) Mestre recebeu confirmação (ACK) do Escravo */
+	if (SOU_MESTRE && idx_bus == 0 && byte == CMD_ACK) {
+		k_sem_give(&sem_ack);
+		return;
+	}
+
+	/* C) Recepção de pacote RGB (apenas quando estiver no modo Receptor) */
+	if (!modo_emissor) {
+		buf_bus[idx_bus++] = byte;
+
+		if (idx_bus == PACKET_SIZE) {
+			k_timer_stop(&timer_rx_bus);
+			idx_bus = 0;
+			k_msgq_put(&fila_pacotes, buf_bus, K_NO_WAIT); /* Entrega ao main() */
+		} else {
+			k_timer_start(&timer_rx_bus, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
 		}
 	}
 }
@@ -179,9 +226,9 @@ static void uart1_isr(const void *arg)
  * ========================================================================= */
 static void executar_pacote(const uint8_t pkt[PACKET_SIZE])
 {
-	/* Valida ID e CRC-8 antes de qualquer ação */
 	if (pkt[0] != DEVICE_ID) {
-		printk("Erro: ID invalido (0x%02X)\r\n", pkt[0]);
+		printk("Ignorado: ID 0x%02X (esta placa aceita apenas 0x%02X)\r\n",
+		       pkt[0], DEVICE_ID);
 		return;
 	}
 	if (pkt[5] != calcular_crc8(pkt, 5)) {
@@ -228,8 +275,9 @@ static void executar_pacote(const uint8_t pkt[PACKET_SIZE])
 
 static void mostrar_status(void)
 {
-	printk("\r\n[%s] MODO: %s\r\n",
+	printk("\r\n[%s | ID 0x%02X] MODO: %s\r\n",
 	       SOU_MESTRE ? "MESTRE" : "ESCRAVO",
+	       DEVICE_ID,
 	       modo_emissor ? "EMISSOR (Envie 6 bytes)" : "RECEPTOR (Aguardando...)");
 }
 
@@ -247,10 +295,13 @@ int main(void)
 	uart_irq_callback_user_data_set(uart0, uart0_cb, NULL);
 	uart_irq_rx_enable(uart0);
 
-	/* Configura interrupção da UART1 (Comunicação entre placas) */
+	/* Configura interrupção da UART1 (Barramento Único) */
 	IRQ_CONNECT(UART1_IRQn, 0, uart1_isr, NULL, 0);
 	irq_enable(UART1_IRQn);
 	UART1->C2 |= UART_C2_RIE_MASK;
+
+	UART1->C1 |= UART_C1_LOOPS_MASK | UART_C1_RSRC_MASK; /* Ativa modo Single-Wire no pino TX */
+	UART1->C3 &= ~UART_C3_TXDIR_MASK;                    /* Mantém pino TX em Hi-Z (escuta) */
 
 	mostrar_status();
 
@@ -265,17 +316,22 @@ int main(void)
 
 		/* 2. MESTRE: A cada 5 segundos pede troca ao Escravo e aguarda ACK */
 		if (SOU_MESTRE && k_uptime_get() >= proxima_troca) {
-			idx = 0;
-			k_sem_reset(&sem_ack);
-			uart_poll_out(uart1, CMD_TROCAR);
-
-			if (k_sem_take(&sem_ack, K_MSEC(500)) == 0) {
-				modo_emissor = !modo_emissor;
-				mostrar_status();
+			/* Evita colisão no barramento se o Escravo estiver enviando um pacote */
+			if (idx_bus != 0) {
+				proxima_troca = k_uptime_get() + RX_TIMEOUT_MS + 10;
 			} else {
-				printk("[MESTRE] Sem resposta do Escravo!\r\n");
+				k_sem_reset(&sem_ack);
+				uint8_t cmd = CMD_TROCAR;
+				uart1_enviar_bytes(&cmd, 1);
+
+				if (k_sem_take(&sem_ack, K_MSEC(500)) == 0) {
+					modo_emissor = !modo_emissor;
+					mostrar_status();
+				} else {
+					printk("[MESTRE] Sem resposta do Escravo!\r\n");
+				}
+				proxima_troca = k_uptime_get() + 5000;
 			}
-			proxima_troca = k_uptime_get() + 5000;
 		}
 
 		/* 3. ESCRAVO: Apenas exibe o novo status quando o Mestre mandar trocar */
