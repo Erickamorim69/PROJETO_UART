@@ -1,0 +1,149 @@
+direction: right
+
+title: "Máquina de Estados - Barramento Single-Wire UART1 com CSMA/CA + CD" {
+  near: top-center
+  shape: text
+  style.font-size: 20
+  style.bold: true
+}
+
+# =========================================================================
+# PLACA 1 (MESTRE - #if defined(PLACA1) | DEVICE_ID = 0x01)
+# =========================================================================
+Placa_1_Mestre: "PLACA 1 (Mestre | ID 0x01)" {
+  style.fill: "#f4f6f9"
+
+  init_m: ● {
+    shape: circle
+    width: 20
+    height: 20
+    style.fill: "#000000"
+  }
+
+  emissor_m: "MODO EMISSOR\n(modo_emissor == true\nUART0 -> fila_tx_bus -> CSMA/CA)" {
+    style.fill: "#d0e2ff"
+    style.stroke: "#0043ce"
+  }
+
+  aguardando_ack: "SINCRONISMO DE TROCA\n(Envia CMD_TROCAR 0xFE via CSMA/CA\nAguarda sem_ack por 500ms)" {
+    style.fill: "#fff1c2"
+    style.stroke: "#b28600"
+  }
+
+  receptor_m: "MODO RECEPTOR\n(modo_emissor == false\nIgnora UART0 | Executa ID 0x01)" {
+    style.fill: "#defbe6"
+    style.stroke: "#198038"
+  }
+
+  # Transições da Placa 1
+  init_m -> emissor_m: "Boot (PLACA1)\nUART1 Single-Wire (Hi-Z)"
+
+  emissor_m -> emissor_m: "6 bytes UART0 -> fila_tx_bus /\nuart1_enviar_seguro()"
+  emissor_m -> aguardando_ack: "Timer 5s (uptime >= proxima_troca)\nsem_reset(&sem_ack)"
+
+  aguardando_ack -> receptor_m: "uart1_isr recebe CMD_ACK (0xFF)\n-> modo_emissor = false"
+  aguardando_ack -> emissor_m: "Falha CSMA (3x) ou Timeout 500ms\n-> Mantém modo_emissor == true"
+
+  receptor_m -> receptor_m: "6 bytes UART1 -> fila_pacotes /\nID == 0x01 & CRC-8 -> PWM LED"
+  receptor_m -> aguardando_ack: "Timer 5s (uptime >= proxima_troca)\nsem_reset(&sem_ack)"
+}
+
+# =========================================================================
+# PLACA 2 (ESCRAVO - #elif defined(PLACA2) | DEVICE_ID = 0x02)
+# =========================================================================
+Placa_2_Escravo: "PLACA 2 (Escravo | ID 0x02)" {
+  style.fill: "#f4f6f9"
+
+  init_e: ● {
+    shape: circle
+    width: 20
+    height: 20
+    style.fill: "#000000"
+  }
+
+  receptor_e: "MODO RECEPTOR\n(modo_emissor == false\nIgnora UART0 | Executa ID 0x02)" {
+    style.fill: "#defbe6"
+    style.stroke: "#198038"
+  }
+
+  enviando_ack: "RESPOSTA DE SINCRONISMO\n(sem_troca_escravo liberado /\nEnvia CMD_ACK 0xFF via CSMA/CA)" {
+    style.fill: "#fff1c2"
+    style.stroke: "#b28600"
+  }
+
+  emissor_e: "MODO EMISSOR\n(modo_emissor == true\nUART0 -> fila_tx_bus -> CSMA/CA)" {
+    style.fill: "#d0e2ff"
+    style.stroke: "#0043ce"
+  }
+
+  # Transições da Placa 2
+  init_e -> receptor_e: "Boot (PLACA2)\nUART1 Single-Wire (Hi-Z)"
+
+  receptor_e -> receptor_e: "6 bytes UART1 -> fila_pacotes /\nID == 0x02 & CRC-8 -> PWM LED"
+  receptor_e -> enviando_ack: "uart1_isr (idx_bus == 0) lê 0xFE\n-> modo_emissor = true"
+
+  enviando_ack -> emissor_e: "uart1_enviar_seguro(CMD_ACK) == true"
+
+  emissor_e -> emissor_e: "6 bytes UART0 -> fila_tx_bus /\nuart1_enviar_seguro()"
+  emissor_e -> receptor_e: "uart1_isr (idx_bus == 0) lê 0xFE\n-> modo_emissor = false + envia ACK"
+}
+
+# =========================================================================
+# SUB-MÁQUINA: PROTOCOLO CSMA/CA + CD (uart1_enviar_seguro)
+# =========================================================================
+CSMA_CA_CD: "Sub-rotina de Transmissão Segura: uart1_enviar_seguro()" {
+  style.fill: "#fdf8f6"
+  style.stroke: "#8a3800"
+
+  fase1_lbt: "FASE 1: Listen-Before-Talk\nCheca idx_bus, RAF, RDRF e GUARD_TIME (4ms)" {
+    style.fill: "#ffffff"
+  }
+
+  backoff: "BACKOFF ASSIMÉTRICO\n(DEVICE_ID * 3ms) + (tentativa * 4ms) + jitter" {
+    style.fill: "#ffd7d9"
+    style.stroke: "#da1e28"
+  }
+
+  fase2_3_tx: "FASE 2 & 3: Tomada Atômica e Envio\nirq_lock -> desabilita RX -> TXDIR=1 ->\nuart_poll_out -> aguarda TC -> TXDIR=0 (Hi-Z)" {
+    style.fill: "#e8daff"
+    style.stroke: "#6929c4"
+  }
+
+  fase4_cd: "FASE 4: Detecção de Colisão (CD)\nVerifica flags FE (Framing) e NF (Noise)" {
+    style.fill: "#fff1c2"
+    style.stroke: "#b28600"
+  }
+
+  tx_ok: "SUCESSO (return true)" {
+    style.fill: "#defbe6"
+    style.stroke: "#198038"
+  }
+
+  tx_falha: "FALHA (return false)" {
+    style.fill: "#ffd7d9"
+    style.stroke: "#da1e28"
+  }
+
+  fase1_lbt -> backoff: "Barramento ocupado\n(colisoes_detectadas++)"
+  backoff -> fase1_lbt: "tentativa < 3\n(Espera <= 200ms)"
+  backoff -> tx_falha: "Timeout 200ms ou\ntentativa >= 3"
+
+  fase1_lbt -> fase2_3_tx: "Linha livre\n(Checagem atômica OK)"
+  fase2_3_tx -> fase4_cd: "Stop bit concluído\nReabilita RE e RIE"
+
+  fase4_cd -> tx_ok: "FE == 0 && NF == 0"
+  fase4_cd -> backoff: "Colisão elétrica (FE/NF != 0)\ncolisoes_detectadas++"
+}
+
+# =========================================================================
+# COMUNICAÇÃO NO BARRAMENTO FÍSICO SINGLE-WIRE (UART1)
+# =========================================================================
+Placa_1_Mestre.aguardando_ack -> Placa_2_Escravo.receptor_e: "Barramento UART1: CMD_TROCAR (0xFE)" {
+  style.stroke-dash: 4
+  style.stroke: "#6929c4"
+}
+
+Placa_2_Escravo.enviando_ack -> Placa_1_Mestre.aguardando_ack: "Barramento UART1: CMD_ACK (0xFF)" {
+  style.stroke-dash: 4
+  style.stroke: "#6929c4"
+}
