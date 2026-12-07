@@ -1,0 +1,96 @@
+direction: right
+
+title: Máquina de Estados - Sincronismo por Botão {
+  near: top-center
+  shape: text
+  style.font-size: 20
+  style.bold: true
+}
+
+# =========================================================================
+# PLACA 1 (MESTRE - Controla o Botão de Sincronismo)
+# =========================================================================
+Placa_1_Mestre: Placa 1 (Mestre / Botão) {
+  style.fill: "#f4f6f9"
+
+  init_m: ● {
+    shape: circle
+    width: 20
+    height: 20
+    style.fill: "#000000"
+  }
+
+  emissor_m: "MODO EMISSOR\n(modo_emissor == true\nRepassa UART0 -> UART1)" {
+    style.fill: "#d0e2ff"
+    style.stroke: "#0043ce"
+  }
+
+  aguardando_ack: "AGUARDANDO ACK\n(k_sem_take sem_ack 500ms)" {
+    style.fill: "#fff1c2"
+    style.stroke: "#b28600"
+  }
+
+  receptor_m: "MODO RECEPTOR\n(modo_emissor == false\nRecebe UART1 -> PWM LED)" {
+    style.fill: "#defbe6"
+    style.stroke: "#198038"
+  }
+
+  # Transições do Mestre
+  init_m -> emissor_m: "Boot (SOU_MESTRE == true)"
+
+  emissor_m -> emissor_m: "Recebe 6 bytes UART0 /\nEnvia via UART1 (uart_poll_out)"
+  emissor_m -> aguardando_ack: "[Evento: Botão Pressionado]\nidx = 0; envia CMD_TROCAR (0xFE)"
+
+  aguardando_ack -> receptor_m: "Recebe CMD_ACK (0xFF) /\nmodo_emissor = false"
+
+  aguardando_ack -> emissor_m: "Timeout 500ms sem ACK\n(Mantém modo_emissor == true)"
+
+  receptor_m -> receptor_m: "Recebe 6 bytes UART1 /\nValida ID e CRC-8 -> Atualiza PWM"
+  receptor_m -> aguardando_ack: "[Evento: Botão Pressionado]\nidx = 0; envia CMD_TROCAR (0xFE)"
+}
+
+# =========================================================================
+# PLACA 2 (ESCRAVO - Responde às ordens de troca)
+# =========================================================================
+Placa_2_Escravo: Placa 2 (Escravo) {
+  style.fill: "#f4f6f9"
+
+  init_e: ● {
+    shape: circle
+    width: 20
+    height: 20
+    style.fill: "#000000"
+  }
+
+  receptor_e: "MODO RECEPTOR\n(modo_emissor == false\nRecebe UART1 -> PWM LED)" {
+    style.fill: "#defbe6"
+    style.stroke: "#198038"
+  }
+
+  emissor_e: "MODO EMISSOR\n(modo_emissor == true\nRepassa UART0 -> UART1)" {
+    style.fill: "#d0e2ff"
+    style.stroke: "#0043ce"
+  }
+
+  # Transições do Escravo
+  init_e -> receptor_e: "Boot (SOU_MESTRE == false)"
+
+  receptor_e -> receptor_e: "Recebe 6 bytes UART1 /\nValida ID e CRC-8 -> Atualiza PWM"
+  receptor_e -> emissor_e: "Recebe CMD_TROCAR (0xFE) /\nmodo_emissor = true; envia CMD_ACK (0xFF)"
+
+  emissor_e -> emissor_e: "Recebe 6 bytes UART0 /\nEnvia via UART1 (uart_poll_out)"
+  emissor_e -> receptor_e: "Recebe CMD_TROCAR (0xFE) /\nmodo_emissor = false; envia CMD_ACK (0xFF)"
+}
+
+# =========================================================================
+# SINCRONISMO ENTRE AS PLACAS (UART1)
+# =========================================================================
+Placa_1_Mestre.aguardando_ack -> Placa_2_Escravo.receptor_e: "UART1: CMD_TROCAR (0xFE)" {
+  style.stroke-dash: 4
+  style.stroke: "#6929c4"
+}
+
+Placa_2_Escravo.emissor_e -> Placa_1_Mestre.aguardando_ack: "UART1: CMD_ACK (0xFF)" {
+  style.stroke-dash: 4
+  style.stroke: "#6929c4"
+}
