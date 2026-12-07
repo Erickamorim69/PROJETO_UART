@@ -1,6 +1,6 @@
 direction: right
 
-title: Máquina de Estados - Sincronismo por Botão {
+title: "Máquina de Estados - Sincronismo por Botão PTA13 (PLACA1 vs PLACA2)" {
   near: top-center
   shape: text
   style.font-size: 20
@@ -8,9 +8,9 @@ title: Máquina de Estados - Sincronismo por Botão {
 }
 
 # =========================================================================
-# PLACA 1 (MESTRE - Controla o Botão de Sincronismo)
+# PLACA 1 (MESTRE - #if defined(PLACA1))
 # =========================================================================
-Placa_1_Mestre: Placa 1 (Mestre / Botão) {
+Placa_1_Mestre: "PLACA 1 (Mestre / Botão PTA13)" {
   style.fill: "#f4f6f9"
 
   init_m: ● {
@@ -20,39 +20,47 @@ Placa_1_Mestre: Placa 1 (Mestre / Botão) {
     style.fill: "#000000"
   }
 
-  emissor_m: "MODO EMISSOR\n(modo_emissor == true\nRepassa UART0 -> UART1)" {
+  emissor_m: "MODO EMISSOR\n(modo_emissor == true\nUART0 -> buffer[6] -> UART1)" {
     style.fill: "#d0e2ff"
     style.stroke: "#0043ce"
   }
 
-  aguardando_ack: "AGUARDANDO ACK\n(k_sem_take sem_ack 500ms)" {
+  debounce_m: "DEBOUNCE BOTÃO (PTA13)\n(Borda de descida + k_msleep(20))" {
+    style.fill: "#e5e0df"
+    style.stroke: "#525252"
+  }
+
+  aguardando_ack: "AGUARDANDO ACK\n(idx = 0; envia CMD_TROCAR 0xFE;\nk_sem_take sem_ack 500ms)" {
     style.fill: "#fff1c2"
     style.stroke: "#b28600"
   }
 
-  receptor_m: "MODO RECEPTOR\n(modo_emissor == false\nRecebe UART1 -> PWM LED)" {
+  receptor_m: "MODO RECEPTOR\n(modo_emissor == false\nUART1 -> fila_pacotes -> PWM)" {
     style.fill: "#defbe6"
     style.stroke: "#198038"
   }
 
-  # Transições do Mestre
-  init_m -> emissor_m: "Boot (SOU_MESTRE == true)"
+  # Transições da Placa 1
+  init_m -> emissor_m: "Boot (#if defined(PLACA1))\nSOU_MESTRE = true"
 
-  emissor_m -> emissor_m: "Recebe 6 bytes UART0 /\nEnvia via UART1 (uart_poll_out)"
-  emissor_m -> aguardando_ack: "[Evento: Botão Pressionado]\nidx = 0; envia CMD_TROCAR (0xFE)"
+  emissor_m -> emissor_m: "6 bytes na UART0 /\nuart_poll_out(uart1)"
+  emissor_m -> debounce_m: "botao_anterior && !botao_atual\n(PTA13 == 0)"
 
-  aguardando_ack -> receptor_m: "Recebe CMD_ACK (0xFF) /\nmodo_emissor = false"
+  debounce_m -> emissor_m: "Após 20ms: PTA13 != 0\n(Ruído / Falso acionamento)"
+  debounce_m -> aguardando_ack: "Após 20ms: PTA13 == 0\n(Botão confirmado)"
 
-  aguardando_ack -> emissor_m: "Timeout 500ms sem ACK\n(Mantém modo_emissor == true)"
+  aguardando_ack -> receptor_m: "uart1_isr recebe CMD_ACK (0xFF)\n-> modo_emissor = false"
+  aguardando_ack -> emissor_m: "Timeout 500ms (sem_ack expirou)\n-> Mantém modo_emissor == true"
 
-  receptor_m -> receptor_m: "Recebe 6 bytes UART1 /\nValida ID e CRC-8 -> Atualiza PWM"
-  receptor_m -> aguardando_ack: "[Evento: Botão Pressionado]\nidx = 0; envia CMD_TROCAR (0xFE)"
+  receptor_m -> receptor_m: "6 bytes na UART1 /\nValida ID/CRC-8 -> executar_pacote()"
+  receptor_m -> debounce_m: "botao_anterior && !botao_atual\n(PTA13 == 0)"
+  debounce_m -> receptor_m: "Timeout 500ms (se veio de Receptor)\n-> Mantém modo_emissor == false"
 }
 
 # =========================================================================
-# PLACA 2 (ESCRAVO - Responde às ordens de troca)
+# PLACA 2 (ESCRAVO - #elif defined(PLACA2))
 # =========================================================================
-Placa_2_Escravo: Placa 2 (Escravo) {
+Placa_2_Escravo: "PLACA 2 (Escravo)" {
   style.fill: "#f4f6f9"
 
   init_e: ● {
@@ -62,24 +70,24 @@ Placa_2_Escravo: Placa 2 (Escravo) {
     style.fill: "#000000"
   }
 
-  receptor_e: "MODO RECEPTOR\n(modo_emissor == false\nRecebe UART1 -> PWM LED)" {
+  receptor_e: "MODO RECEPTOR\n(modo_emissor == false\nUART1 -> fila_pacotes -> PWM)" {
     style.fill: "#defbe6"
     style.stroke: "#198038"
   }
 
-  emissor_e: "MODO EMISSOR\n(modo_emissor == true\nRepassa UART0 -> UART1)" {
+  emissor_e: "MODO EMISSOR\n(modo_emissor == true\nUART0 -> buffer[6] -> UART1)" {
     style.fill: "#d0e2ff"
     style.stroke: "#0043ce"
   }
 
-  # Transições do Escravo
-  init_e -> receptor_e: "Boot (SOU_MESTRE == false)"
+  # Transições da Placa 2
+  init_e -> receptor_e: "Boot (#elif defined(PLACA2))\nSOU_MESTRE = false"
 
-  receptor_e -> receptor_e: "Recebe 6 bytes UART1 /\nValida ID e CRC-8 -> Atualiza PWM"
-  receptor_e -> emissor_e: "Recebe CMD_TROCAR (0xFE) /\nmodo_emissor = true; envia CMD_ACK (0xFF)"
+  receptor_e -> receptor_e: "6 bytes na UART1 /\nValida ID/CRC-8 -> executar_pacote()"
+  receptor_e -> emissor_e: "uart1_isr (idx == 0) recebe CMD_TROCAR (0xFE)\n-> modo_emissor = true; envia CMD_ACK (0xFF);\nk_sem_give(sem_troca_escravo)"
 
-  emissor_e -> emissor_e: "Recebe 6 bytes UART0 /\nEnvia via UART1 (uart_poll_out)"
-  emissor_e -> receptor_e: "Recebe CMD_TROCAR (0xFE) /\nmodo_emissor = false; envia CMD_ACK (0xFF)"
+  emissor_e -> emissor_e: "6 bytes na UART0 /\nuart_poll_out(uart1)"
+  emissor_e -> receptor_e: "uart1_isr (idx == 0) recebe CMD_TROCAR (0xFE)\n-> modo_emissor = false; envia CMD_ACK (0xFF);\nk_sem_give(sem_troca_escravo)"
 }
 
 # =========================================================================
