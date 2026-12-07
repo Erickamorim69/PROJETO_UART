@@ -9,7 +9,7 @@
 #endif
 
 /* =========================================================================
- * 1. CONFIGURAÇÕES GERAIS
+ * 1. CONFIGURAÇÕES GERAIS E PARÂMETROS DE COLISÃO (CSMA/CA + CD)
  * ========================================================================= */
 #if defined(PLACA1)
 	#define SOU_MESTRE      true
@@ -19,25 +19,28 @@
 	#define DEVICE_ID       0x02  /* Endereço da Placa 2 */
 #endif
 
-#define PACKET_SIZE     6     /* Tamanho fixo do pacote: [ID, R, G, B, AÇÃO, CRC] */
-#define RX_TIMEOUT_MS   50    /* Tempo máximo para completar os 6 bytes */
+#define PACKET_SIZE         6     /* Tamanho fixo do pacote: [ID, R, G, B, AÇÃO, CRC] */
+#define RX_TIMEOUT_MS       50    /* Tempo máximo para completar os 6 bytes */
+#define GUARD_TIME_MS       4     /* Silêncio mínimo no barramento antes de transmitir */
+#define CSMA_MAX_WAIT_MS    200   /* Tempo máximo aguardando o barramento desocupar */
+#define TX_MAX_RETRIES      3     /* Tentativas em caso de colisão simultânea */
 
 /* Ações aceitas no byte 4 do pacote */
-#define ACT_LIGAR       0x01
-#define ACT_DESLIGAR    0x02
-#define ACT_TOGGLE      0x03
-#define ACT_PISCA_1S    0x04
-#define ACT_PISCA_2S    0x05
+#define ACT_LIGAR           0x01
+#define ACT_DESLIGAR        0x02
+#define ACT_TOGGLE          0x03
+#define ACT_PISCA_1S        0x04
+#define ACT_PISCA_2S        0x05
 
 /* Comandos internos de sincronia entre as placas (UART1) */
-#define CMD_TROCAR      0xFE  /* Mestre avisa: "Vamos trocar de papel" */
-#define CMD_ACK         0xFF  /* Escravo responde: "Ok, já troquei" */
+#define CMD_TROCAR          0xFE  /* Mestre avisa: "Vamos trocar de papel" */
+#define CMD_ACK             0xFF  /* Escravo responde: "Ok, já troquei" */
 
 /* =========================================================================
  * 2. HARDWARE E VARIÁVEIS DE ESTADO
  * ========================================================================= */
 static const struct device *const uart0 = DEVICE_DT_GET(DT_NODELABEL(uart0)); /* PC */
-static const struct device *const uart1 = DEVICE_DT_GET(DT_NODELABEL(uart1)); /* Barramento Único */
+static const struct device *const uart1 = DEVICE_DT_GET(DT_NODELABEL(uart1)); /* Barramento Single-Wire */
 
 /* Papel atual: Mestre começa enviando (true), Escravo começa recebendo (false) */
 static volatile bool modo_emissor = SOU_MESTRE;
@@ -49,10 +52,15 @@ static uint8_t idx_pc = 0;
 static uint8_t buf_bus[PACKET_SIZE];
 static volatile uint8_t idx_bus = 0;
 
-/* Fila que entrega pacotes completos da interrupção para o main() */
-K_MSGQ_DEFINE(fila_pacotes, PACKET_SIZE, 8, 1);
+/* Controle temporal e estatística do detector de colisões */
+static volatile int64_t ultimo_rx_ms = 0;
+static volatile uint32_t colisoes_detectadas = 0;
 
-/* Semáforos para avisar o main() que houve troca de estado */
+/* Filas de pacotes: recepção do barramento e transmissão vinda do PC */
+K_MSGQ_DEFINE(fila_pacotes, PACKET_SIZE, 8, 1);
+K_MSGQ_DEFINE(fila_tx_bus, PACKET_SIZE, 4, 1);
+
+/* Semáforos para sincronismo de troca de papel */
 K_SEM_DEFINE(sem_ack, 0, 1);
 K_SEM_DEFINE(sem_troca_escravo, 0, 1);
 
@@ -78,7 +86,6 @@ static void atualizar_leds(bool ligar)
 	pwm_tpm_CnV(TPM0, 1, b); /* Azul:     PTD1  */
 }
 
-/* Tarefa agendada que inverte o LED automaticamente no modo pisca */
 static void tarefa_pisca(struct k_work *work)
 {
 	if (tempo_pisca_ms > 0) {
@@ -89,7 +96,7 @@ static void tarefa_pisca(struct k_work *work)
 K_WORK_DELAYABLE_DEFINE(work_pisca, tarefa_pisca);
 
 /* =========================================================================
- * 4. VALIDAÇÃO (CRC-8) E TIMEOUT DE RECEPÇÃO
+ * 4. VALIDAÇÃO (CRC-8) E TIMEOUTS DE RECEPÇÃO
  * ========================================================================= */
 static uint8_t calcular_crc8(const uint8_t *dados, size_t len)
 {
@@ -103,7 +110,6 @@ static uint8_t calcular_crc8(const uint8_t *dados, size_t len)
 	return crc;
 }
 
-/* Se demorar mais de 50ms entre um byte e outro no barramento, descarta */
 static void timeout_bus_cb(struct k_timer *timer)
 {
 	ARG_UNUSED(timer);
@@ -119,32 +125,130 @@ static void timeout_pc_cb(struct k_timer *timer)
 K_TIMER_DEFINE(timer_rx_pc, timeout_pc_cb, NULL);
 
 /* =========================================================================
- * 5. TRANSMISSÃO HALF-DUPLEX (SEM ECO LOCAL) E INTERRUPÇÕES DAS UARTS
+ * 5. DETECTOR DE COLISÕES (CSMA/CA + CD) E TRANSMISSÃO SINGLE-WIRE
  * ========================================================================= */
-static void uart1_enviar_bytes(const uint8_t *dados, size_t len)
+
+/* Retorna true se a placa estiver recebendo dados ou dentro da janela de guarda */
+static inline bool barramento_ocupado(void)
 {
-	UART1->C2 &= ~UART_C2_RIE_MASK;   /* Desabilita interrupção de RX */
-	UART1->C3 |= UART_C3_TXDIR_MASK;  /* Pino TX assume como saída no barramento */
-
-	for (size_t i = 0; i < len; i++) {
-		uart_poll_out(uart1, dados[i]);
+	/* 1. Pacote multi-byte da outra placa em andamento */
+	if (idx_bus > 0) {
+		return true;
 	}
 
-	/* Aguarda o stop bit sair fisicamente antes de soltar a linha */
-	while (!(UART1->S1 & UART_S1_TC_MASK)) {
+	/* 2. Start bit detectado ou byte sendo deslocado no receptor neste momento */
+	if (UART1->S2 & UART_S2_RAF_MASK) {
+		return true;
 	}
 
-	UART1->C3 &= ~UART_C3_TXDIR_MASK; /* Libera o barramento (volta para Hi-Z) */
-
-	/* Limpa eventual byte residual no buffer de recepção */
-	while (UART1->S1 & (UART_S1_RDRF_MASK | UART_S1_OR_MASK | UART_S1_FE_MASK | UART_S1_NF_MASK)) {
-		(void)UART1->D;
+	/* 3. Byte recém-chegado aguardando leitura na UART1 */
+	if (UART1->S1 & UART_S1_RDRF_MASK) {
+		return true;
 	}
 
-	UART1->C2 |= UART_C2_RIE_MASK;    /* Reabilita interrupção de RX */
+	/* 4. Janela de guarda após o último byte recebido */
+	if ((k_uptime_get() - ultimo_rx_ms) < GUARD_TIME_MS) {
+		return true;
+	}
+
+	return false;
 }
 
-/* UART0 (PC -> Placa): Lê 6 bytes do computador e repassa ao barramento */
+/* Backoff assimétrico por ID da placa + jitter de hardware */
+static void aplicar_backoff(uint8_t tentativa)
+{
+	uint32_t jitter = k_cycle_get_32() & 0x03; /* 0 a 3 ms */
+	uint32_t atraso_ms = (DEVICE_ID * 3U) + (tentativa * 4U) + jitter;
+	k_msleep(atraso_ms);
+}
+
+/* Envia bytes somente após confirmar que nenhuma mensagem está sendo recebida */
+static bool uart1_enviar_seguro(const uint8_t *dados, size_t len, uint8_t max_tentativas)
+{
+	for (uint8_t tentativa = 0; tentativa < max_tentativas; tentativa++) {
+		int64_t inicio_espera = k_uptime_get();
+		bool houve_contencao = false;
+
+		/* FASE 1: Escuta o barramento antes de transmitir (Listen-Before-Talk) */
+		while (barramento_ocupado()) {
+			if (!houve_contencao) {
+				houve_contencao = true;
+				colisoes_detectadas++;
+				printk("[COLISAO #%u] Recebendo mensagem no barramento; aguardando linha livre...\r\n",
+				       colisoes_detectadas);
+			}
+
+			if ((k_uptime_get() - inicio_espera) >= CSMA_MAX_WAIT_MS) {
+				printk("[COLISAO] Timeout: barramento ocupado por mais de %d ms.\r\n",
+				       CSMA_MAX_WAIT_MS);
+				return false;
+			}
+			k_msleep(1);
+		}
+
+		/* Se aguardou uma recepção terminar, aplica backoff antes de disputar o fio */
+		if (houve_contencao) {
+			aplicar_backoff(tentativa);
+			if (barramento_ocupado()) {
+				continue; /* Outra placa assumiu antes; tenta novamente */
+			}
+		}
+
+		/* FASE 2: Checagem atômica final e tomada do barramento */
+		unsigned int key = irq_lock();
+		if (barramento_ocupado()) {
+			irq_unlock(key);
+			colisoes_detectadas++;
+			aplicar_backoff(tentativa);
+			continue;
+		}
+
+		/* Desabilita RX durante o envio próprio e coloca TX como saída */
+		UART1->C2 &= ~(UART_C2_RIE_MASK | UART_C2_RE_MASK);
+		UART1->C3 |= UART_C3_TXDIR_MASK;
+		irq_unlock(key);
+
+		/* FASE 3: Transmissão física dos bytes */
+		for (size_t i = 0; i < len; i++) {
+			uart_poll_out(uart1, dados[i]);
+		}
+
+		/* Aguarda o último stop bit sair antes de soltar a linha */
+		while (!(UART1->S1 & UART_S1_TC_MASK)) {
+		}
+
+		/* Libera o barramento (volta TX para alta impedância Hi-Z) */
+		UART1->C3 &= ~UART_C3_TXDIR_MASK;
+
+		/* FASE 4: Verifica se houve colisão elétrica (Framing/Noise Error) */
+		uint8_t s1_pos = UART1->S1;
+		bool colisao_eletrica = (s1_pos & (UART_S1_FE_MASK | UART_S1_NF_MASK)) != 0;
+
+		/* Limpa registradores residuais e reabilita a escuta */
+		while (UART1->S1 & (UART_S1_RDRF_MASK | UART_S1_OR_MASK | UART_S1_FE_MASK | UART_S1_NF_MASK)) {
+			(void)UART1->D;
+		}
+		UART1->C2 |= (UART_C2_RE_MASK | UART_C2_RIE_MASK);
+
+		if (colisao_eletrica) {
+			colisoes_detectadas++;
+			printk("[COLISAO #%u] Colisao simultanea detectada! Reenviando...\r\n",
+			       colisoes_detectadas);
+			aplicar_backoff(tentativa + 1);
+			continue;
+		}
+
+		return true; /* Envio concluído sem colisão */
+	}
+
+	return false;
+}
+
+/* =========================================================================
+ * 6. INTERRUPÇÕES DAS UARTS
+ * ========================================================================= */
+
+/* UART0 (PC -> Placa): Lê 6 bytes do PC e enfileira para envio seguro no barramento */
 static void uart0_cb(const struct device *dev, void *user_data)
 {
 	ARG_UNUSED(user_data);
@@ -157,7 +261,7 @@ static void uart0_cb(const struct device *dev, void *user_data)
 	while (uart_fifo_read(dev, &byte, 1) == 1) {
 		if (!modo_emissor) {
 			idx_pc = 0;
-			continue; /* Se estiver no modo Receptor, ignora o PC */
+			continue; /* Ignora entrada do PC quando estiver como Receptor */
 		}
 
 		buf_pc[idx_pc++] = byte;
@@ -165,23 +269,24 @@ static void uart0_cb(const struct device *dev, void *user_data)
 		if (idx_pc == PACKET_SIZE) {
 			k_timer_stop(&timer_rx_pc);
 			idx_pc = 0;
-			uart1_enviar_bytes(buf_pc, PACKET_SIZE);
+			k_msgq_put(&fila_tx_bus, buf_pc, K_NO_WAIT);
 		} else {
 			k_timer_start(&timer_rx_pc, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
 		}
 	}
 }
 
-/* UART1 (Barramento Único): Trata sincronismo e recebe pacotes RGB */
+/* UART1 (Barramento Single-Wire): Trata sincronismo e recebe pacotes RGB */
 static void uart1_isr(const void *arg)
 {
 	ARG_UNUSED(arg);
 	uint8_t s1 = UART1->S1;
 
-	/* Limpa flags de erro (Overrun/Framing/Noise) para não travar o receptor Kinetis */
+	/* Limpa flags de erro (Overrun/Framing/Noise) para não travar a UART1 */
 	if (s1 & (UART_S1_OR_MASK | UART_S1_FE_MASK | UART_S1_NF_MASK)) {
 		(void)UART1->D;
 		idx_bus = 0;
+		ultimo_rx_ms = k_uptime_get();
 		return;
 	}
 
@@ -190,14 +295,13 @@ static void uart1_isr(const void *arg)
 	}
 
 	uint8_t byte = UART1->D;
+	ultimo_rx_ms = k_uptime_get();
 
 	/* A) Escravo recebeu ordem de troca do Mestre */
 	if (!SOU_MESTRE && idx_bus == 0 && byte == CMD_TROCAR) {
 		k_timer_stop(&timer_rx_bus);
 		modo_emissor = !modo_emissor;
-		uint8_t ack = CMD_ACK;
-		uart1_enviar_bytes(&ack, 1); /* Confirma troca sem gerar eco */
-		k_sem_give(&sem_troca_escravo);
+		k_sem_give(&sem_troca_escravo); /* main() enviará CMD_ACK com detecção de colisão */
 		return;
 	}
 
@@ -207,22 +311,20 @@ static void uart1_isr(const void *arg)
 		return;
 	}
 
-	/* C) Recepção de pacote RGB (apenas quando estiver no modo Receptor) */
-	if (!modo_emissor) {
-		buf_bus[idx_bus++] = byte;
+	/* C) Recepção de pacote RGB */
+	buf_bus[idx_bus++] = byte;
 
-		if (idx_bus == PACKET_SIZE) {
-			k_timer_stop(&timer_rx_bus);
-			idx_bus = 0;
-			k_msgq_put(&fila_pacotes, buf_bus, K_NO_WAIT); /* Entrega ao main() */
-		} else {
-			k_timer_start(&timer_rx_bus, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
-		}
+	if (idx_bus == PACKET_SIZE) {
+		k_timer_stop(&timer_rx_bus);
+		idx_bus = 0;
+		k_msgq_put(&fila_pacotes, buf_bus, K_NO_WAIT);
+	} else {
+		k_timer_start(&timer_rx_bus, K_MSEC(RX_TIMEOUT_MS), K_NO_WAIT);
 	}
 }
 
 /* =========================================================================
- * 6. PROCESSAMENTO DO PACOTE E LOOP PRINCIPAL
+ * 7. PROCESSAMENTO DO PACOTE E LOOP PRINCIPAL
  * ========================================================================= */
 static void executar_pacote(const uint8_t pkt[PACKET_SIZE])
 {
@@ -236,7 +338,6 @@ static void executar_pacote(const uint8_t pkt[PACKET_SIZE])
 		return;
 	}
 
-	/* Para qualquer pisca-pisca anterior */
 	k_work_cancel_delayable(&work_pisca);
 	tempo_pisca_ms = 0;
 
@@ -275,10 +376,11 @@ static void executar_pacote(const uint8_t pkt[PACKET_SIZE])
 
 static void mostrar_status(void)
 {
-	printk("\r\n[%s | ID 0x%02X] MODO: %s\r\n",
+	printk("\r\n[%s | ID 0x%02X] MODO: %s | Colisoes evitadas: %u\r\n",
 	       SOU_MESTRE ? "MESTRE" : "ESCRAVO",
 	       DEVICE_ID,
-	       modo_emissor ? "EMISSOR (Envie 6 bytes)" : "RECEPTOR (Aguardando...)");
+	       modo_emissor ? "EMISSOR (Envie 6 bytes)" : "RECEPTOR (Aguardando...)",
+	       colisoes_detectadas);
 }
 
 int main(void)
@@ -290,53 +392,64 @@ int main(void)
 	pwm_tpm_Ch_Init(TPM2, 1, TPM_PWM_L, GPIOB, 19);
 	pwm_tpm_Ch_Init(TPM0, 1, TPM_PWM_L, GPIOD, 1);
 	atualizar_leds(false);
-
 	/* Configura interrupção da UART0 (PC) */
 	uart_irq_callback_user_data_set(uart0, uart0_cb, NULL);
 	uart_irq_rx_enable(uart0);
 
-	/* Configura interrupção da UART1 (Barramento Único) */
+	/* Configura UART1 em modo Single-Wire nativo (LOOPS + RSRC) com TX em Hi-Z */
 	IRQ_CONNECT(UART1_IRQn, 0, uart1_isr, NULL, 0);
 	irq_enable(UART1_IRQn);
-	UART1->C2 |= UART_C2_RIE_MASK;
-
-	UART1->C1 |= UART_C1_LOOPS_MASK | UART_C1_RSRC_MASK; /* Ativa modo Single-Wire no pino TX */
-	UART1->C3 &= ~UART_C3_TXDIR_MASK;                    /* Mantém pino TX em Hi-Z (escuta) */
+	UART1->C1 |= (UART_C1_LOOPS_MASK | UART_C1_RSRC_MASK);
+	UART1->C3 &= ~UART_C3_TXDIR_MASK;
+	UART1->C2 |= (UART_C2_TE_MASK | UART_C2_RE_MASK | UART_C2_RIE_MASK);
 
 	mostrar_status();
 
-	uint8_t pacote[PACKET_SIZE];
+	uint8_t pacote_rx[PACKET_SIZE];
+	uint8_t pacote_tx[PACKET_SIZE];
 	int64_t proxima_troca = k_uptime_get() + 5000;
 
 	while (1) {
-		/* 1. Se chegou pacote RGB na fila, executa a ação no LED */
-		if (k_msgq_get(&fila_pacotes, pacote, K_MSEC(50)) == 0) {
-			executar_pacote(pacote);
+		/* 1. Processa pacotes recebidos pelo barramento */
+		if (k_msgq_get(&fila_pacotes, pacote_rx, K_MSEC(10)) == 0) {
+			executar_pacote(pacote_rx);
 		}
 
-		/* 2. MESTRE: A cada 5 segundos pede troca ao Escravo e aguarda ACK */
-		if (SOU_MESTRE && k_uptime_get() >= proxima_troca) {
-			/* Evita colisão no barramento se o Escravo estiver enviando um pacote */
-			if (idx_bus != 0) {
-				proxima_troca = k_uptime_get() + RX_TIMEOUT_MS + 10;
-			} else {
-				k_sem_reset(&sem_ack);
-				uint8_t cmd = CMD_TROCAR;
-				uart1_enviar_bytes(&cmd, 1);
+		/* 2. Envia pacotes vindos do PC somente após verificar se o barramento está livre */
+		if (k_msgq_get(&fila_tx_bus, pacote_tx, K_NO_WAIT) == 0) {
+			if (!modo_emissor) {
+				printk("[COLISAO/TROCA] Envio cancelado: placa mudou para RECEPTOR.\r\n");
+			} else if (!uart1_enviar_seguro(pacote_tx, PACKET_SIZE, TX_MAX_RETRIES)) {
+				printk("[ERRO] Falha ao enviar pacote apos %d tentativas.\r\n", TX_MAX_RETRIES);
+			}
+		}
 
+		/* 3. ESCRAVO: Responde ACK com detecção de colisão após receber CMD_TROCAR */
+		if (!SOU_MESTRE && k_sem_take(&sem_troca_escravo, K_NO_WAIT) == 0) {
+			uint8_t ack = CMD_ACK;
+			if (uart1_enviar_seguro(&ack, 1, TX_MAX_RETRIES)) {
+				mostrar_status();
+			} else {
+				printk("[ESCRAVO] Falha ao enviar ACK no barramento ocupado!\r\n");
+			}
+		}
+
+		/* 4. MESTRE: A cada 5 segundos pede troca ao Escravo verificando colisão */
+		if (SOU_MESTRE && k_uptime_get() >= proxima_troca) {
+			k_sem_reset(&sem_ack);
+			uint8_t cmd = CMD_TROCAR;
+
+			if (uart1_enviar_seguro(&cmd, 1, TX_MAX_RETRIES)) {
 				if (k_sem_take(&sem_ack, K_MSEC(500)) == 0) {
 					modo_emissor = !modo_emissor;
 					mostrar_status();
 				} else {
 					printk("[MESTRE] Sem resposta do Escravo!\r\n");
 				}
-				proxima_troca = k_uptime_get() + 5000;
+			} else {
+				printk("[MESTRE] Troca adiada devido a colisao no barramento.\r\n");
 			}
-		}
-
-		/* 3. ESCRAVO: Apenas exibe o novo status quando o Mestre mandar trocar */
-		if (!SOU_MESTRE && k_sem_take(&sem_troca_escravo, K_NO_WAIT) == 0) {
-			mostrar_status();
+			proxima_troca = k_uptime_get() + 5000;
 		}
 	}
 }
